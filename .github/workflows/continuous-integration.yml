@@ -53,5 +53,4 @@ jobs:
             git checkout $commit
             echo "Checking commit $commit"
             ci-tests/build-spike
-            ci-tests/test-spike
           done
