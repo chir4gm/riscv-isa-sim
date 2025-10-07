@@ -59,6 +59,235 @@ static void commit_log_print_value(FILE *log_file, int width, uint64_t val)
   commit_log_print_value(log_file, width, &val);
 }
 
+
+struct rvfi_signals_t {
+  reg_t order;
+  reg_t pc_rdata;
+  reg_t pc_wdata;
+  reg_t insn;
+  reg_t rs1_addr;
+  reg_t rs2_addr;
+  reg_t rs1_v;
+  reg_t rs2_v;
+  reg_t rd_addr;
+  reg_t rd_v;
+  reg_t is_scalar;
+  std::string disasm;
+  bool valid;
+};
+
+static rvfi_signals_t g_rvfi = {0};
+// Function to capture RVFI signals before instruction execution
+static void capture_rvfi_pre_execution(processor_t* p, reg_t pc, insn_t insn)
+{
+  // Update order counter
+  g_rvfi.order++;
+  
+  // Set PC rdata (current PC)
+  g_rvfi.pc_rdata = pc;
+  
+  // Set instruction
+  g_rvfi.insn = insn.bits();
+  
+  // Capture disassembly
+  g_rvfi.disasm = p->get_disassembler()->disassemble(insn);
+  
+  // Initialize source registers
+  g_rvfi.rs1_addr = 0;
+  g_rvfi.rs2_addr = 0;
+  g_rvfi.rs1_v = 0;
+  g_rvfi.rs2_v = 0;
+  
+  // Check if this is a vector instruction by looking at the opcode
+  bool is_vector_insn = false;
+  if (insn.length() == 4) {
+    uint32_t opcode = insn.bits() & 0x7F;
+    is_vector_insn = (opcode == 0x57); // V-extension opcode
+  }
+  
+  // Extract and capture source register addresses and values
+  if (insn.length() == 4) { // 32-bit instruction
+    uint32_t inst_bits = insn.bits();
+    
+    // Extract rs1 and rs2 addresses (standard RISC-V encoding)
+    g_rvfi.rs1_addr = (inst_bits >> 15) & 0x1f; // bits 19:15
+    g_rvfi.rs2_addr = (inst_bits >> 20) & 0x1f; // bits 24:20
+    
+    // Capture rs1 and rs2 values BEFORE execution
+    if (is_vector_insn) {
+      // For vector instructions, read from vector registers
+      try {
+        g_rvfi.rs1_v = (g_rvfi.rs1_addr != 0) ? p->VU.elt<uint64_t>(g_rvfi.rs1_addr, 0) : 0;
+        g_rvfi.rs2_v = (g_rvfi.rs2_addr != 0) ? p->VU.elt<uint64_t>(g_rvfi.rs2_addr, 0) : 0;
+      } catch (...) {
+        g_rvfi.rs1_v = 0;
+        g_rvfi.rs2_v = 0;
+      }
+    } else {
+      // For scalar instructions, read from integer registers
+      g_rvfi.rs1_v = (g_rvfi.rs1_addr != 0) ? p->get_state()->XPR[g_rvfi.rs1_addr] : 0;
+      g_rvfi.rs2_v = (g_rvfi.rs2_addr != 0) ? p->get_state()->XPR[g_rvfi.rs2_addr] : 0;
+    }
+    
+  } else if (insn.length() == 2) { // 16-bit compressed instruction
+    uint16_t inst_bits = insn.bits() & 0xFFFF;
+    uint16_t opcode = inst_bits & 0x3;
+    uint16_t funct3 = (inst_bits >> 13) & 0x7;
+    
+    // Compressed instructions are always scalar (no vector compressed instructions)
+    switch (opcode) {
+      case 0x0: // C0 - Quadrant 0
+        switch (funct3) {
+          case 0x0: // C.ADDI4SPN
+            g_rvfi.rs1_addr = 2; // sp
+            break;
+          case 0x2: // C.LW
+          case 0x3: // C.FLW/C.LD
+          case 0x6: // C.SW
+          case 0x7: // C.FSW/C.SD
+            g_rvfi.rs1_addr = 8 + ((inst_bits >> 7) & 0x7); // rs1' = 8 + bits[9:7]
+            if (funct3 == 0x6 || funct3 == 0x7) { // Store instructions
+              g_rvfi.rs2_addr = 8 + ((inst_bits >> 2) & 0x7); // rs2' = 8 + bits[4:2]
+            }
+            break;
+        }
+        break;
+        
+      case 0x1: // C1 - Quadrant 1
+        switch (funct3) {
+          case 0x0: // C.ADDI/C.NOP
+          case 0x1: // C.JAL/C.ADDIW
+          case 0x2: // C.LI
+          case 0x3: // C.ADDI16SP/C.LUI
+            g_rvfi.rs1_addr = (inst_bits >> 7) & 0x1f; // rd/rs1
+            break;
+          case 0x4: // C.SRLI/C.SRAI/C.ANDI/C.SUB/C.XOR/C.OR/C.AND
+            g_rvfi.rs1_addr = 8 + ((inst_bits >> 7) & 0x7); // rs1' = 8 + bits[9:7]
+            if (((inst_bits >> 10) & 0x3) == 0x3) { // C.SUB/C.XOR/C.OR/C.AND
+              g_rvfi.rs2_addr = 8 + ((inst_bits >> 2) & 0x7); // rs2' = 8 + bits[4:2]
+            }
+            break;
+          case 0x5: // C.J
+            // No source registers
+            break;
+          case 0x6: // C.BEQZ
+          case 0x7: // C.BNEZ
+            g_rvfi.rs1_addr = 8 + ((inst_bits >> 7) & 0x7); // rs1' = 8 + bits[9:7]
+            break;
+        }
+        break;
+        
+      case 0x2: // C2 - Quadrant 2
+        switch (funct3) {
+          case 0x0: // C.SLLI
+          case 0x4: // C.JR/C.MV/C.EBREAK/C.JALR/C.ADD
+            g_rvfi.rs1_addr = (inst_bits >> 7) & 0x1f; // rs1/rd
+            if (((inst_bits >> 12) & 0x1) == 0x1 || (inst_bits & 0x7F) != 0) { // C.ADD or C.MV
+              g_rvfi.rs2_addr = (inst_bits >> 2) & 0x1f; // rs2
+            }
+            break;
+          case 0x2: // C.LWSP
+          case 0x3: // C.FLWSP/C.LDSP
+            g_rvfi.rs1_addr = 2; // sp
+            break;
+          case 0x6: // C.SWSP
+          case 0x7: // C.FSWSP/C.SDSP
+            g_rvfi.rs1_addr = 2; // sp
+            g_rvfi.rs2_addr = (inst_bits >> 2) & 0x1f; // rs2
+            break;
+        }
+        break;
+    }
+    
+    // Compressed instructions always use integer registers
+    g_rvfi.rs1_v = (g_rvfi.rs1_addr != 0) ? p->get_state()->XPR[g_rvfi.rs1_addr] : 0;
+    g_rvfi.rs2_v = (g_rvfi.rs2_addr != 0) ? p->get_state()->XPR[g_rvfi.rs2_addr] : 0;
+  }
+  
+  // Initialize destination register (will be updated after execution)
+  g_rvfi.rd_addr = 0;
+  g_rvfi.rd_v = 0;
+  g_rvfi.is_scalar = is_vector_insn ? 0 : 1; // Set based on instruction type
+}
+
+// Function to update destination register info after instruction execution (RV32IMC + Zve64x focused)
+static void update_rvfi_post_execution(processor_t* p)
+{
+  auto& reg_writes = p->get_state()->log_reg_write;
+  
+  // Process register writes to get destination register info
+  for (auto item : reg_writes) {
+    if (item.first == 0)
+      continue;
+
+    int rd = item.first >> 4;
+    int reg_type = item.first & 0xf;
+    
+    switch (reg_type) {
+    case 0: // Integer register (RV32I base)
+      g_rvfi.rd_addr = rd;
+      // Read directly from integer register file
+      g_rvfi.rd_v = (rd != 0) ? p->get_state()->XPR[rd] : 0;
+//      g_rvfi.is_scalar = 1;
+      break;
+      
+    case 2: // Vector register (Zve64x extension)
+      g_rvfi.rd_addr = rd;
+      g_rvfi.rd_v = p->VU.elt<uint64_t>(rd, 0);
+      // Just get the first 64-bit element from the vector register
+      // try {
+      // g_rvfi.rd_v = p->VU.elt<uint64_t>(rd, 0);
+      // } catch (...) {
+      //   g_rvfi.rd_v = 0;
+      // }
+ //     g_rvfi.is_scalar = 0;
+      break;
+      
+    case 4: // CSR (Control and Status Registers)
+      g_rvfi.rd_addr = rd;
+      // Read CSR value directly from processor state
+      try {
+        g_rvfi.rd_v = p->get_csr(rd);
+      } catch (...) {
+        g_rvfi.rd_v = 0;
+      }
+  //    g_rvfi.is_scalar = 1;
+      break;
+      
+    case 1: // Floating point - not present in RV32IMC
+    case 3: // Vector control operations - not interested for now
+    default:
+      // Skip these register types
+      break;
+    }
+  }
+  
+  g_rvfi.valid = true;
+}
+
+// Function to output RVFI signals
+static void output_rvfi_signals(FILE* log_file)
+{
+  if (!g_rvfi.valid) return;
+  
+  fprintf(log_file, "RVFI: order=0x%016" PRIx64 
+                   " pc_rdata=0x%08" PRIx64 
+                   " pc_wdata=0x%08" PRIx64 
+                   " insn=0x%08" PRIx64 
+                   " rs1_addr=0x%08" PRIx64 
+                   " rs2_addr=0x%08" PRIx64 
+                   " rs1_v=0x%016" PRIx64 
+                   " rs2_v=0x%016" PRIx64 
+                   " rd_addr=0x%08" PRIx64 
+                   " rd_v=0x%016" PRIx64 
+                   " is_scalar=0x%08" PRIx64 
+                   " disasm=\"%s\"\n",
+          g_rvfi.order, g_rvfi.pc_rdata, g_rvfi.pc_wdata, g_rvfi.insn,
+          g_rvfi.rs1_addr, g_rvfi.rs2_addr, g_rvfi.rs1_v, g_rvfi.rs2_v,
+          g_rvfi.rd_addr, g_rvfi.rd_v, g_rvfi.is_scalar, g_rvfi.disasm.c_str());
+  
+  g_rvfi.valid = false;
+}
 static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
 {
   FILE *log_file = p->get_log_file();
@@ -71,13 +300,13 @@ static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
   int flen = p->get_state()->last_inst_flen;
 
   // print core id on all lines so it is easy to grep
-  fprintf(log_file, "core%4" PRId32 ": ", p->get_id());
+  // fprintf(log_file, "core%4" PRId32 ": ", p->get_id());
 
-  fprintf(log_file, "%1d ", priv);
-  commit_log_print_value(log_file, xlen, pc);
-  fprintf(log_file, " (");
-  commit_log_print_value(log_file, insn.length() * 8, insn.bits());
-  fprintf(log_file, ")");
+  // fprintf(log_file, "%1d ", priv);
+  // commit_log_print_value(log_file, xlen, pc);
+  // fprintf(log_file, " (");
+  // commit_log_print_value(log_file, insn.length() * 8, insn.bits());
+  // fprintf(log_file, ")");
   bool show_vec = false;
 
   for (auto item : reg) {
@@ -116,38 +345,41 @@ static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
     }
 
     if (!show_vec && (is_vreg || is_vec)) {
+      /*
         fprintf(log_file, " e%ld %s%ld l%ld",
                 (long)p->VU.vsew,
                 p->VU.vflmul < 1 ? "mf" : "m",
                 p->VU.vflmul < 1 ? (long)(1 / p->VU.vflmul) : (long)p->VU.vflmul,
-                (long)p->VU.vl->read());
+                (long)p->VU.vl->read()); */
         show_vec = true;
     }
 
     if (!is_vec) {
+      /*
       if (prefix == 'c')
-        fprintf(log_file, " c%d_%s ", rd, csr_name(rd));
+        // fprintf(log_file, " c%d_%s ", rd, csr_name(rd));
       else
-        fprintf(log_file, " %c%-2d ", prefix, rd);
+        // fprintf(log_file, " %c%-2d ", prefix, rd);
+        */
       if (is_vreg)
-        commit_log_print_value(log_file, size, &p->VU.elt<uint8_t>(rd, 0));
-      else
-        commit_log_print_value(log_file, size, item.second.v);
+         commit_log_print_value(log_file, size, &p->VU.elt<uint8_t>(rd, 0));
+      else {}
+        // commit_log_print_value(log_file, size, item.second.v);
     }
   }
 
   for (auto item : load) {
-    fprintf(log_file, " mem ");
-    commit_log_print_value(log_file, xlen, std::get<0>(item));
+    // fprintf(log_file, " mem ");
+    // commit_log_print_value(log_file, xlen, std::get<0>(item));
   }
 
   for (auto item : store) {
-    fprintf(log_file, " mem ");
-    commit_log_print_value(log_file, xlen, std::get<0>(item));
-    fprintf(log_file, " ");
-    commit_log_print_value(log_file, std::get<2>(item) << 3, std::get<1>(item));
+    // fprintf(log_file, " mem ");
+    // commit_log_print_value(log_file, xlen, std::get<0>(item));
+    // fprintf(log_file, " ");
+    // commit_log_print_value(log_file, std::get<2>(item) << 3, std::get<1>(item));
   }
-  fprintf(log_file, "\n");
+  // fprintf(log_file, "\n");
 }
 
 inline void processor_t::update_histogram(reg_t pc)
@@ -161,24 +393,30 @@ inline void processor_t::update_histogram(reg_t pc)
 static inline reg_t execute_insn_fast(processor_t* p, reg_t pc, insn_fetch_t fetch) {
   return fetch.func(p, fetch.insn, pc);
 }
+
+
 static inline reg_t execute_insn_logged(processor_t* p, reg_t pc, insn_fetch_t fetch)
 {
   if (p->get_log_commits_enabled()) {
     commit_log_reset(p);
     commit_log_stash_privilege(p);
+    capture_rvfi_pre_execution(p, pc, fetch.insn);
   }
 
   reg_t npc;
-
   try {
     npc = fetch.func(p, fetch.insn, pc);
     if (npc != PC_SERIALIZE_BEFORE) {
       if (p->get_log_commits_enabled()) {
+        g_rvfi.pc_wdata = npc;
+        update_rvfi_post_execution(p);
+        output_rvfi_signals(p->get_log_file());
         commit_log_print_insn(p, pc, fetch.insn);
       }
      }
   } catch (wait_for_interrupt_t &t) {
       if (p->get_log_commits_enabled()) {
+
         commit_log_print_insn(p, pc, fetch.insn);
       }
       throw;
