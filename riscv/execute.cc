@@ -216,6 +216,7 @@ static void update_rvfi_post_execution(processor_t* p)
   auto& reg_writes = p->get_state()->log_reg_write;
   
   // Process register writes to get destination register info
+  /*
   for (auto item : reg_writes) {
     if (item.first == 0)
       continue;
@@ -261,7 +262,7 @@ static void update_rvfi_post_execution(processor_t* p)
       break;
     }
   }
-  
+  */ 
   g_rvfi.valid = true;
 }
 
@@ -299,6 +300,8 @@ static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
   int xlen = p->get_state()->last_inst_xlen;
   int flen = p->get_state()->last_inst_flen;
 
+  g_rvfi.is_scalar = 1;
+
   // print core id on all lines so it is easy to grep
   // fprintf(log_file, "core%4" PRId32 ": ", p->get_id());
 
@@ -330,6 +333,7 @@ static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
     case 2:
       size = p->VU.VLEN;
       prefix = 'v';
+      g_rvfi.is_scalar = 0;
       is_vreg = true;
       break;
     case 3:
@@ -353,19 +357,16 @@ static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
                 (long)p->VU.vl->read()); */
         show_vec = true;
     }
-
     if (!is_vec) {
-      /*
-      if (prefix == 'c')
-        // fprintf(log_file, " c%d_%s ", rd, csr_name(rd));
-      else
-        // fprintf(log_file, " %c%-2d ", prefix, rd);
-        */
-      if (is_vreg)
-         commit_log_print_value(log_file, size, &p->VU.elt<uint8_t>(rd, 0));
-      else {}
-        // commit_log_print_value(log_file, size, item.second.v);
-    }
+  g_rvfi.rd_addr = rd;
+  if (prefix == 'c') {
+    // CSR - handle separately if needed
+  } else if (is_vreg) {
+    g_rvfi.rd_v = *((uint64_t *)&p->VU.elt<uint8_t>(rd,0));
+  } else {
+    g_rvfi.rd_v = *((uint32_t *) item.second.v);
+  }
+}
   }
 
   for (auto item : load) {
@@ -410,8 +411,8 @@ static inline reg_t execute_insn_logged(processor_t* p, reg_t pc, insn_fetch_t f
       if (p->get_log_commits_enabled()) {
         g_rvfi.pc_wdata = npc;
         update_rvfi_post_execution(p);
-        output_rvfi_signals(p->get_log_file());
         commit_log_print_insn(p, pc, fetch.insn);
+        output_rvfi_signals(p->get_log_file());
       }
      }
   } catch (wait_for_interrupt_t &t) {
